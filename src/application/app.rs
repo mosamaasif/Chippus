@@ -132,15 +132,14 @@ impl Application {
         self.emulator.screen.set_dirty(false);
     }
 
-    fn apply<I: IntoIterator<Item = AppCommand>>(&mut self, commands: I, dt: Duration) {
+    fn apply<I: IntoIterator<Item = AppCommand>>(&mut self, commands: I, _dt: Duration) {
         for command in commands {
             match command {
                 AppCommand::LoadRom(rom) => self.emulator.load_rom(&rom),
                 AppCommand::Pause => self.emulator.pause = true,
                 AppCommand::Resume => self.emulator.pause = false,
                 AppCommand::Step => {
-                    self.emulator.pause = false;
-                    self.emulator.execute_cycle(dt.as_secs_f32());
+                    self.emulator.step_instruction();
                     self.emulator.pause = true;
                 }
             }

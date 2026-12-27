@@ -6,6 +6,11 @@ use std::path::PathBuf;
 use crate::emulator::keyboard::Keyboard;
 use crate::emulator::screen::Screen;
 
+pub const DEFAULT_CPU_FREQ_HZ: f32 = 500.0;
+const TIMER_FREQ_HZ: f32 = 60.0;
+const TIMER_PERIOD: f32 = 1.0 / TIMER_FREQ_HZ;
+const MAX_FRAME_DT: f32 = 0.1;
+
 pub struct Emulator {
     pub ram: [u8; 4096], // The actual Memory or RAM
     pub stack: Vec<u16>, // 16 entires of 16 bits each
@@ -13,8 +18,10 @@ pub struct Emulator {
     pub i: u16,          // The 16-bit Index Register
     pub pc: u16,         // 16-bit program counter
     pub delay_timer: u8, // 8-bit delay timer
-    pub sound_timer: u8, // 8-bit sound timer,
-    total_dt: f32,       // total delay timer value
+    pub sound_timer: u8, // 8-bit sound timer
+    pub cpu_freq_hz: f32,
+    timer_acc: f32,      // accumulated time for 60Hz delay/sound timers
+    cpu_acc: f32,        // accumulated time for CPU cycles
 
     pub screen: Screen,     // screen structure
     pub keyboard: Keyboard, // keyboard structure
@@ -52,11 +59,13 @@ impl Emulator {
             i: 0,
             delay_timer: 0,
             sound_timer: 0,
+            cpu_freq_hz: DEFAULT_CPU_FREQ_HZ,
             screen: Screen::new(),
             keyboard: Keyboard::new(),
             pause: true,
             rom_len: 0,
-            total_dt: 0.0f32,
+            timer_acc: 0.0f32,
+            cpu_acc: 0.0f32,
             rng: ThreadRng::default(),
         };
 
@@ -315,14 +324,27 @@ impl Emulator {
     }
 
     pub fn execute_cycle(&mut self, dt: f32) {
-        if !self.pause {
-            self.update_timer(dt);
-            // fetch instruction from memory
-            let instruction = self.fetch_instruction();
-
-            // decode and execute instruction
-            self.execute_instruction(instruction);
+        if self.pause {
+            return;
         }
+        let dt = dt.clamp(0.0, MAX_FRAME_DT);
+
+        self.update_timers(dt);
+
+        if self.cpu_freq_hz > 0.0 {
+            let cycle_period = 1.0 / self.cpu_freq_hz;
+            self.cpu_acc += dt;
+            while self.cpu_acc >= cycle_period {
+                self.cpu_acc -= cycle_period;
+                self.step_instruction();
+            }
+        }
+    }
+
+    /// Executes a single CHIP-8 instruction immediately (used by the STEP button).
+    pub fn step_instruction(&mut self) {
+        let instruction = self.fetch_instruction();
+        self.execute_instruction(instruction);
     }
 
     pub fn load_rom(&mut self, romfile: &PathBuf) {
@@ -355,14 +377,98 @@ impl Emulator {
         (0x200, 0x200 + self.rom_len)
     }
 
-    fn update_timer(&mut self, dt: f32) {
-        if self.delay_timer > 0 {
-            self.total_dt += dt;
-            const TIMER_PERIOD: f32 = 1.0 / 60.0;
-            while self.total_dt > TIMER_PERIOD {
-                self.total_dt -= TIMER_PERIOD;
+    fn update_timers(&mut self, dt: f32) {
+        if self.delay_timer == 0 && self.sound_timer == 0 {
+            self.timer_acc = 0.0;
+            return;
+        }
+        self.timer_acc += dt;
+        while self.timer_acc >= TIMER_PERIOD {
+            self.timer_acc -= TIMER_PERIOD;
+            if self.delay_timer > 0 {
                 self.delay_timer -= 1;
             }
+            if self.sound_timer > 0 {
+                self.sound_timer -= 1;
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Loads a tiny ROM that increments V0 by 1 in an infinite loop:
+    /// 0x200: 7001 (ADD V0, 1)
+    /// 0x202: 1200 (JP 0x200)
+    fn load_counter_loop(emu: &mut Emulator) {
+        emu.ram[0x200] = 0x70;
+        emu.ram[0x201] = 0x01;
+        emu.ram[0x202] = 0x12;
+        emu.ram[0x203] = 0x00;
+        emu.rom_len = 4;
+        emu.pc = 0x200;
+        emu.pause = false;
+    }
+
+    #[test]
+    fn cpu_and_timers_are_decoupled() {
+        let mut emu = Emulator::new();
+        load_counter_loop(&mut emu);
+        emu.cpu_freq_hz = 600.0;
+        emu.delay_timer = 100;
+        emu.sound_timer = 100;
+
+        // 0.1s at 600Hz CPU = 60 instructions = 30 iterations of (ADD V0,1; JP 0x200).
+        // 0.1s at 60Hz timers = 6 ticks.
+        for _ in 0..10 {
+            emu.execute_cycle(0.01);
+        }
+        assert_eq!(emu.v[0], 30);
+        assert!(
+            emu.delay_timer == 94 || emu.delay_timer == 95,
+            "unexpected delay_timer: {}",
+            emu.delay_timer
+        );
+        assert_eq!(emu.sound_timer, emu.delay_timer);
+
+        // Doubling CPU frequency changes instruction throughput without altering timer rate.
+        let prev_v0 = emu.v[0];
+        let prev_dt = emu.delay_timer;
+        emu.cpu_freq_hz = 1200.0;
+        for _ in 0..10 {
+            emu.execute_cycle(0.01);
+        }
+        assert_eq!(emu.v[0] - prev_v0, 60);
+        let timer_drop = prev_dt - emu.delay_timer;
+        assert!(
+            timer_drop == 6 || timer_drop == 5,
+            "unexpected timer drop: {}",
+            timer_drop
+        );
+    }
+
+    #[test]
+    fn timers_do_not_underflow() {
+        let mut emu = Emulator::new();
+        load_counter_loop(&mut emu);
+        emu.delay_timer = 2;
+        emu.sound_timer = 1;
+
+        emu.execute_cycle(0.1);
+        assert_eq!(emu.delay_timer, 0);
+        assert_eq!(emu.sound_timer, 0);
+    }
+
+    #[test]
+    fn step_instruction_runs_exactly_one_instruction() {
+        let mut emu = Emulator::new();
+        load_counter_loop(&mut emu);
+        emu.pause = true;
+
+        emu.step_instruction();
+        assert_eq!(emu.v[0], 1);
+        assert_eq!(emu.pc, 0x202);
     }
 }
