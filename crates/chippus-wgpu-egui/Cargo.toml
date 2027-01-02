@@ -1,0 +1,14 @@
+[package]
+name = "chippus-wgpu-egui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+chippus.workspace = true
+wgpu.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+pollster.workspace = true
