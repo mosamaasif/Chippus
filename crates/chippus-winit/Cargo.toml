@@ -1,0 +1,11 @@
+[package]
+name = "chippus-winit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+chippus.workspace = true
+winit.workspace = true
